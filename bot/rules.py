@@ -5,6 +5,7 @@ claude.md changes, this file should change with it in the same commit.
 """
 import json
 import os
+import re
 from datetime import datetime, timedelta
 
 CATEGORY_OVERRIDES_PATH = os.path.join(os.path.dirname(__file__), "category_overrides.json")
@@ -39,6 +40,21 @@ KNOWN_MISLABELED_PAYOFF_DESCRIPTIONS = (
     "ONLINE SCHEDULED PAYMENT TO ACCT# 7298",  # BofA Travel Rewards Visa payoff, shows up as Loans
 )
 
+# Truthifi reports a not-yet-posted transaction with this type. Once it posts
+# it comes back as a second record with a real type, often a later date and a
+# differently worded description, so sync's exact-match dedup keeps both.
+PENDING_TRANSACTION_TYPE = "memo"
+PENDING_TO_POSTED_MAX_DAYS = 5
+
+# ACH pulls reach the brokerage up to about a week after leaving the bank.
+BROKERAGE_DEPOSIT_WINDOW_DAYS = 7
+
+# Bank boilerplate that says nothing about who the counterparty is.
+_GENERIC_DESCRIPTION_WORDS = {
+    "CO", "THE", "WEB", "PPD", "ID", "IND", "NAME", "ORIG", "ENTRY", "DESCR",
+    "SEC", "PURCHASE", "PAYMENT", "PAYPAL", "PAYPALSI", "TST", "ONLINE", "COM",
+}
+
 
 def _parse_date(s):
     return datetime.strptime(s, "%Y-%m-%d")
@@ -56,6 +72,134 @@ def _near(date_a, date_b, days=NEAR_DATE_WINDOW_DAYS):
         return abs((_parse_date(date_a) - _parse_date(date_b)).days) <= days
     except (TypeError, ValueError):
         return False
+
+
+def _description_words(description):
+    # Amazon's pending rows say MKTPLACE where the posted ones say MKTPL*<id>.
+    text = description.upper().replace("MKTPLACE", "MKTPL")
+    return set(re.findall(r"[^\W\d_]{2,}", text)) - _GENERIC_DESCRIPTION_WORDS
+
+
+def _reference_ids(description):
+    """Bank reference numbers in a description: long tokens, mostly digits."""
+    return {
+        tok for tok in re.findall(r"[A-Z0-9]{8,}", description.upper())
+        if sum(c.isdigit() for c in tok) >= 4
+    }
+
+
+def _is_posted_copy(pending, posted):
+    """True when `posted` looks like the settled version of `pending`. The
+    caller has already checked account, amount and date."""
+    flows = {pending.get("Flow Direction"), posted.get("Flow Direction")}
+    if flows == {"inflow", "outflow"}:
+        return False  # a charge and its refund, not two copies of one charge
+    a, b = pending.get("Description") or "", posted.get("Description") or ""
+    refs_a, refs_b = _reference_ids(a), _reference_ids(b)
+    if refs_a and refs_b:
+        return bool(refs_a & refs_b)
+    return bool(_description_words(a) & _description_words(b))
+
+
+def drop_pending_duplicates(rows):
+    """Remove each pending row whose posted copy is also in `rows`.
+
+    Returns (kept_rows, dropped_rows). Each posted row cancels at most one
+    pending row, closest date first, so two real purchases of the same amount
+    are not collapsed into one. A pending row with no posted copy is kept: it
+    is the only record of that transaction. Runs at analysis time, so it also
+    corrects what is already archived without rewriting any CSV.
+    """
+    def key(row):
+        try:
+            cents = round(float(row.get("Amount")) * 100)
+        except (TypeError, ValueError):
+            return None
+        return (row.get("Account Name"), row.get("Last4"), cents)
+
+    posted_by_key = {}
+    for i, row in enumerate(rows):
+        if row.get("Category") and row.get("Transaction Type") != PENDING_TRANSACTION_TYPE:
+            posted_by_key.setdefault(key(row), []).append(i)
+
+    pairs = []
+    for i, row in enumerate(rows):
+        if not row.get("Category") or row.get("Transaction Type") != PENDING_TRANSACTION_TYPE:
+            continue
+        if key(row) is None:
+            continue
+        for j in posted_by_key.get(key(row), []):
+            try:
+                gap = (_parse_date(rows[j]["Date"]) - _parse_date(row["Date"])).days
+            except (KeyError, TypeError, ValueError):
+                continue
+            if 0 <= gap <= PENDING_TO_POSTED_MAX_DAYS and _is_posted_copy(row, rows[j]):
+                pairs.append((gap, i, j))
+
+    dropped, used = set(), set()
+    for _, i, j in sorted(pairs):
+        if i not in dropped and j not in used:
+            dropped.add(i)
+            used.add(j)
+    return (
+        [r for i, r in enumerate(rows) if i not in dropped],
+        [r for i, r in enumerate(rows) if i in dropped],
+    )
+
+
+def drop_country_suffix_duplicates(rows):
+    """Remove the second copy of a posted row that Truthifi re-sent with only
+    a trailing " US" added to (or taken off) the description, on the same
+    account and date for the same amount. Returns (kept_rows, dropped_rows).
+
+    Rows with identical descriptions are left alone: two equal transit fares
+    or coffees on one day are real. Pairing is one to one.
+    """
+    def key(row, description):
+        return (row.get("Date"), row.get("Account Name"), row.get("Last4"),
+                row.get("Transaction Type"), row.get("Flow Direction"),
+                str(row.get("Amount")), description)
+
+    plain = {}
+    for i, row in enumerate(rows):
+        plain.setdefault(key(row, (row.get("Description") or "").upper()), []).append(i)
+
+    dropped = set()
+    for i, row in enumerate(rows):
+        desc = (row.get("Description") or "").upper()
+        if not row.get("Category") or not desc.endswith(" US"):
+            continue
+        twins = plain.get(key(row, desc[:-len(" US")].rstrip()))
+        if twins:
+            twins.pop()
+            dropped.add(i)
+    return (
+        [r for i, r in enumerate(rows) if i not in dropped],
+        [r for i, r in enumerate(rows) if i in dropped],
+    )
+
+
+def transfer_direction(row):
+    """"inflow", "outflow" or None (unknown) for a transfer row.
+
+    Truthifi labels every transfer's flow "transfer", never inflow/outflow,
+    so the direction has to come from the transaction type. A pending row's
+    type does not say either, which leaves its description.
+    """
+    flow = row.get("Flow Direction")
+    if flow in ("inflow", "outflow"):
+        return flow
+    kind = row.get("Transaction Type")
+    if kind in ("cash_deposit", "refund", "credit_card_payment_or_credit"):
+        return "inflow"
+    if kind in ("payment_from_account", "cash_withdrawal"):
+        return "outflow"
+    desc = (row.get("Description") or "").lower()
+    if re.search(r"\b(transfer|payment) from\b|\bcredit\b|\bdeposit\b", desc):
+        return "inflow"
+    if re.search(r"\b(transfer|payment) to\b|\bwithdrawal\b", desc):
+        return "outflow"
+    return None
 
 
 def other_expenses_bucket(description):
@@ -109,20 +253,30 @@ def classify(rows):
         "savings_total": float,
         "income_total": float,
         "excluded": [rows...],   # de-duplicated internal transfers/payoffs
+        "pending_duplicates": [rows...],    # pending copies of posted rows
+        "resent_duplicates": [rows...],     # posted rows sent twice, reworded
+        "assumed_card_payoffs": [rows...],  # subset of excluded: Robinhood
+                                 # payments taken to be card payoffs with no
+                                 # matching payment line on the card
       }
     Each row in needs/wants gets a "_signed_amount" field: positive for a
     normal charge, negative for a refund/credit against that category (so
     totals net out correctly).
     """
+    rows, resent_duplicates = drop_country_suffix_duplicates(rows)
+    rows, pending_duplicates = drop_pending_duplicates(rows)
     rows = apply_category_overrides(rows)
 
     cc_received = [
         r for r in rows if r.get("Category") == "CreditCardPaymentReceived"
     ]
-    savings_transfer_inflows = [
+    brokerage_deposits = [
         r for r in rows
-        if r.get("Category") == "Transfer" and r.get("Flow Direction") == "inflow"
-        and "saving" in (r.get("Account Type") or "").lower()
+        if r.get("Transaction Type") == "cash_deposit"
+        and (r.get("Account Type") or "").lower() == "investing"
+        and "robinhood" in (r.get("Institution") or "").lower()
+        # not a move between two Robinhood accounts
+        and "transfer from" not in (r.get("Description") or "").lower()
     ]
     rh_card_payments = [
         r for r in rows
@@ -130,7 +284,7 @@ def classify(rows):
         and "robinhood" in (r.get("Account Name") or "").lower()
     ]
 
-    needs, wants, excluded = [], [], []
+    needs, wants, excluded, assumed_card_payoffs = [], [], [], []
     savings_total = 0.0
     income_total = 0.0
 
@@ -148,28 +302,36 @@ def classify(rows):
             continue
 
         if category == "Transfer":
-            if flow == "inflow":
-                excluded.append(row)  # mirror side of some other outflow
-                continue
-            desc_lower = description.lower()
-            if "robinhood" in desc_lower:
-                is_card_payoff = any(
+            direction = transfer_direction(row)
+            is_robinhood = "robinhood" in description.lower()
+            is_savings_account = "saving" in (row.get("Account Type") or "").lower()
+            if is_savings_account and direction == "inflow" and not is_robinhood:
+                # Counted on the savings account's side only. The checking
+                # side is excluded below, so it can't be counted twice or
+                # confused with another same-day transfer of the same amount.
+                savings_total += float(amount)
+            elif is_robinhood and direction != "inflow":
+                if any(
                     _amounts_match(amount, p["Amount"]) and _near(row["Date"], p["Date"])
                     for p in rh_card_payments
-                )
-                if is_card_payoff:
+                ):
                     excluded.append(row)
-                else:
+                elif any(
+                    _amounts_match(amount, d["Amount"])
+                    and _near(row["Date"], d["Date"], BROKERAGE_DEPOSIT_WINDOW_DAYS)
+                    for d in brokerage_deposits
+                ) or (direction == "outflow" and float(amount).is_integer()):
                     savings_total += float(amount)
-                continue
-            is_to_savings = any(
-                _amounts_match(amount, s["Amount"]) and _near(row["Date"], s["Date"])
-                for s in savings_transfer_inflows
-            )
-            if is_to_savings:
-                savings_total += float(amount)
+                else:
+                    # Neither side is archived (the card's history starts
+                    # 2026-04, the brokerage's 2025-08). Brokerage funding is
+                    # made in whole dollars and card balances are not.
+                    excluded.append(row)
+                    assumed_card_payoffs.append(row)
             else:
-                excluded.append(row)  # ATM withdrawal, Zelle-to-self, check, etc.
+                # Money coming back from Robinhood, the other side of a
+                # transfer, an ATM withdrawal, Zelle-to-self, a check, etc.
+                excluded.append(row)
             continue
 
         # Mislabeled card payoff hiding under a normal category: matches a
@@ -214,4 +376,7 @@ def classify(rows):
         "savings_total": savings_total,
         "income_total": income_total,
         "excluded": excluded,
+        "pending_duplicates": pending_duplicates,
+        "resent_duplicates": resent_duplicates,
+        "assumed_card_payoffs": assumed_card_payoffs,
     }

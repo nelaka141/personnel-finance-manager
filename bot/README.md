@@ -90,7 +90,8 @@ non-zero when Drive is not usable.
 ## Tests
 
 ```
-python -m unittest discover -s bot -t . -p 'test_*.py'
+pip install pytest
+python -m pytest bot
 ```
 
 `sync` expects `new_txns.json` to be the raw list of records returned by the
