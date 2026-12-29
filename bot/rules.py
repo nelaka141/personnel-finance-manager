@@ -147,6 +147,38 @@ def drop_pending_duplicates(rows):
     )
 
 
+def drop_country_suffix_duplicates(rows):
+    """Remove the second copy of a posted row that Truthifi re-sent with only
+    a trailing " US" added to (or taken off) the description, on the same
+    account and date for the same amount. Returns (kept_rows, dropped_rows).
+
+    Rows with identical descriptions are left alone: two equal transit fares
+    or coffees on one day are real. Pairing is one to one.
+    """
+    def key(row, description):
+        return (row.get("Date"), row.get("Account Name"), row.get("Last4"),
+                row.get("Transaction Type"), row.get("Flow Direction"),
+                str(row.get("Amount")), description)
+
+    plain = {}
+    for i, row in enumerate(rows):
+        plain.setdefault(key(row, (row.get("Description") or "").upper()), []).append(i)
+
+    dropped = set()
+    for i, row in enumerate(rows):
+        desc = (row.get("Description") or "").upper()
+        if not row.get("Category") or not desc.endswith(" US"):
+            continue
+        twins = plain.get(key(row, desc[:-len(" US")].rstrip()))
+        if twins:
+            twins.pop()
+            dropped.add(i)
+    return (
+        [r for i, r in enumerate(rows) if i not in dropped],
+        [r for i, r in enumerate(rows) if i in dropped],
+    )
+
+
 def transfer_direction(row):
     """"inflow", "outflow" or None (unknown) for a transfer row.
 
@@ -222,6 +254,7 @@ def classify(rows):
         "income_total": float,
         "excluded": [rows...],   # de-duplicated internal transfers/payoffs
         "pending_duplicates": [rows...],    # pending copies of posted rows
+        "resent_duplicates": [rows...],     # posted rows sent twice, reworded
         "assumed_card_payoffs": [rows...],  # subset of excluded: Robinhood
                                  # payments taken to be card payoffs with no
                                  # matching payment line on the card
@@ -230,6 +263,7 @@ def classify(rows):
     normal charge, negative for a refund/credit against that category (so
     totals net out correctly).
     """
+    rows, resent_duplicates = drop_country_suffix_duplicates(rows)
     rows, pending_duplicates = drop_pending_duplicates(rows)
     rows = apply_category_overrides(rows)
 
@@ -343,5 +377,6 @@ def classify(rows):
         "income_total": income_total,
         "excluded": excluded,
         "pending_duplicates": pending_duplicates,
+        "resent_duplicates": resent_duplicates,
         "assumed_card_payoffs": assumed_card_payoffs,
     }

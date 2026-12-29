@@ -306,6 +306,7 @@ def run_analysis(as_of=None, window_days=DEFAULT_WINDOW_DAYS, drive=None,
         },
         "excluded_count": len(result["excluded"]),
         "pending_duplicates": result["pending_duplicates"],
+        "resent_duplicates": result["resent_duplicates"],
         "assumed_card_payoffs": result["assumed_card_payoffs"],
         "cash_flow": {
             "income": result["income_total"],
@@ -369,6 +370,11 @@ def render_html(report):
     if report.get("pending_duplicates"):
         notes.append(f"{len(report['pending_duplicates'])} pending transactions "
                      "were left out because their posted copy is already counted.")
+    if report.get("resent_duplicates"):
+        notes.append(
+            "Counted once although the archive holds them twice: "
+            + ", ".join(f"{r['Date']} {r['Description']} {_fmt_money(float(r['Amount']))}"
+                        for r in report["resent_duplicates"]) + ".")
     if report.get("assumed_card_payoffs"):
         notes.append(
             "Treated as Robinhood card payoffs, not savings, although the card's "

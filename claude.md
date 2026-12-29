@@ -232,6 +232,10 @@ rewriting those CSVs.
    for the same amount 0-5 days later with a matching description, pairing them one
    to one. Keep a `memo` row that has no posted copy: it is the only record of that
    transaction. The CSVs in Drive are not rewritten.
+   Also drop a posted row that repeats another with the same date, account and
+   amount when the descriptions differ only by a trailing " US" (Primo Brands on
+   the Costco card, 2026-09-16 and 2026-10-14). Do not drop same-day rows with
+   identical descriptions: those can be real repeat purchases.
 2. CATEGORIZATION: Group all transactions into strict 50/30/20 buckets:
    - Needs (50%): Housing, utilities, grocers, insurance, minimum card payments.
    - Wants (30%): Dining out, shopping, streaming services, entertainment.

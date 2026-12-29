@@ -83,6 +83,21 @@ def test_different_reference_numbers_are_different_transactions():
     assert drop_pending_duplicates(rows)[1] == []
 
 
+def test_posted_row_resent_with_a_country_suffix_counts_once():
+    rows = [_charge("2026-09-16", "PRIMO BRANDS/WATERSERV US", 104.89),
+            _charge("2026-09-16", "PRIMO BRANDS/WATERSERV", 104.89)]
+    result = classify(rows)
+    assert len(result["wants"]) == 1
+    assert result["resent_duplicates"] == [rows[0]]
+
+
+def test_real_same_day_repeats_are_kept():
+    rows = [_charge("2026-09-11", "PATH TAPP PAYGO CP", 3),
+            _charge("2026-09-11", "PATH TAPP PAYGO CP", 3),
+            _charge("2026-09-12", "PATH TAPP PAYGO CP US", 3)]
+    assert len(classify(rows)["wants"]) == 3
+
+
 # -- savings --
 
 def _robinhood(date, amount, kind="payment_from_account"):
