@@ -219,10 +219,24 @@ rewriting those CSVs.
    BofA checking (tagged Loans) is a BofA Travel Rewards Visa payoff.
    Likewise, a "Robinhood" transfer that matches a same-day Robinhood Credit Card
    payment line is a card payoff, not brokerage funding — do not count it as Savings.
+   When neither the card's payment line nor a matching brokerage deposit is in the
+   archive, a whole-dollar "Robinhood" payment is brokerage funding and any other
+   amount is a card payoff; the report lists the payoffs assumed this way.
+   Money coming *back* from Robinhood is not Savings.
+   Truthifi labels the flow of every transfer "transfer", so tell money in from
+   money out by transaction type (`cash_deposit` vs `payment_from_account`), never
+   by the flow column.
+   DROP PENDING COPIES: Truthifi returns a not-yet-posted transaction with type
+   `memo`, then returns it again under a real type once it posts. The archive keeps
+   both. At analysis time, drop a `memo` row when the same account has a posted row
+   for the same amount 0-5 days later with a matching description, pairing them one
+   to one. Keep a `memo` row that has no posted copy: it is the only record of that
+   transaction. The CSVs in Drive are not rewritten.
 2. CATEGORIZATION: Group all transactions into strict 50/30/20 buckets:
    - Needs (50%): Housing, utilities, grocers, insurance, minimum card payments.
    - Wants (30%): Dining out, shopping, streaming services, entertainment.
    - Savings (20%): Transfers to savings accounts, Robinhood brokerage investments.
+     This is gross: money moved back out is not subtracted.
 3. TOP EXPENSE ITEMS: Within the Needs bucket and separately within the Wants bucket,
    rank the individual line-item transactions by amount (descending, after
    de-duplication) and identify the top 15 items in each bucket over the rolling-year
